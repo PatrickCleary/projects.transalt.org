@@ -11,3 +11,9 @@
   to = "/3-dollar-citibike.html"
   status = 200
   force = true
+  
+[[redirects]]
+  from = "https://citibike.transalt.org/*"
+  to = "https://ta-demo.patrickcleary.com/:splat"
+  status = 200
+  force = true
