@@ -29,7 +29,7 @@ import { useReach, useRoutes, useWalkshed } from "../lib/queries";
 import { useResetMap, useSelectStation } from "../lib/mapControl";
 import { useMapStore } from "../lib/mapStore";
 import { StoryController } from "../lib/storyController";
-import { WalkshedLayer, walkshedBounds } from "../lib/walksheds";
+import { WalkshedLayer } from "../lib/walksheds";
 import { toStation } from "../lib/handlers";
 import {
   BRAND_ORANGE,
@@ -40,9 +40,10 @@ import {
   FULL_VIEW,
 } from "../lib/constants";
 import Narrator from "./Narrator";
-import { StepLegend } from "./Legend";
+import { ExploreHint } from "./Legend";
 import { SearchBar } from "./SearchBar";
 import { useIsMobile } from "../lib/useIsMobile";
+import { pointerCanHover } from "../lib/pointer";
 import { AnimatePresence, motion } from "motion/react";
 import { X } from "lucide-react";
 import IntroOverlay from "./IntroOverlay";
@@ -70,6 +71,9 @@ const transformRequest: maplibregl.RequestTransformFunction = (url) => {
   }
   return { url };
 };
+
+// Canvas resolution cap (see the pixelRatio prop below).
+const MAX_PIXEL_RATIO = 2;
 
 // One react-query client for the whole island.
 const queryClient = new QueryClient();
@@ -235,6 +239,10 @@ function MapView({
     // hovered dock's own label, and clearing it would yank it out from under
     // the pointer. (Pins were tall enough to mask this; dots aren't.)
     if (e.originalEvent.target !== e.target.getCanvas()) return;
+    // A tap sends a synthetic mousemove first. Treating it as a hover would put
+    // the name bubble up, and iOS Safari then drops the tap's click (see
+    // pointer.ts) — the dock would need a second tap to pick.
+    if (!pointerCanHover()) return;
     // Pointer over anything pickable (dots, their hit pads, pins).
     e.target.getCanvas().style.cursor = e.features?.length ? "pointer" : "";
     const id = e.features?.[0]?.properties?.station_id;
@@ -335,10 +343,6 @@ function MapView({
       case "far":
         story.holdFar(layers, exploring);
         break;
-      case "compare":
-      case "final":
-        story.holdFar();
-        break;
     }
   }, [phase, layers, exploring]);
 
@@ -360,28 +364,13 @@ function MapView({
   useEffect(() => {
     if (!selected || !walkshedQuery.isSuccess) return;
     shedsRef.current?.setData(walkshedQuery.data);
-
-    // A far-step switch (a fresh pick flies in via selectStation instead):
-    // frame the new origin's shown walksheds, padded clear of the top-left card
-    // and the bottom control bar.
-    const { phase, layers } = useApp.getState();
-    const data = walkshedQuery.data;
-    if (phase !== "far" || !data) return;
-    const tiers = [layers.near && 11, layers.far && 45].filter(Boolean) as (
-      | 11
-      | 45
-    )[];
-    const bounds = walkshedBounds(data, tiers);
-    if (!bounds) return;
-    mapRef.current?.fitBounds(bounds, {
-      padding: { top: 90, bottom: 120, left: 40, right: 40 },
-      duration: 1200,
-    });
+    // A far-step switch (exploring) is framed by FinalPanel, which comes back
+    // up for the new origin.
   }, [selected, walkshedQuery.isSuccess, walkshedQuery.data]);
 
   const reach = reachQuery.data;
   const counts: Record<number, number> | null = reach
-    ? { 11: reach["11"].length, 45: reach["45"].length }
+    ? { 13: reach["13"].length, 45: reach["45"].length }
     : null;
   const error = reachQuery.error
     ? reachQuery.error instanceof Error
@@ -390,9 +379,9 @@ function MapView({
     : null;
 
   const [ref, { height }] = useMeasure();
-  // The card has content on the far step only (see StepLegend); the near
-  // step's count lives in the reflect panel.
-  const showCard = phase === "far";
+  // The card only comes up while exploring (see ExploreHint): the story's map
+  // keys live in its panels.
+  const showCard = phase === "far" && exploring;
 
   return (
     <>
@@ -422,6 +411,14 @@ function MapView({
             onClick={handleClick}
             onMouseMove={handleMouseMove}
             onMouseLeave={handleMouseLeave}
+            // 3× phones would otherwise render 2.25× the pixels of 2× for a
+            // difference nobody can see — and the draw-out repaints the whole
+            // canvas (map + trip lines, interleaved) every frame.
+            pixelRatio={
+              typeof window === "undefined"
+                ? 1
+                : Math.min(window.devicePixelRatio || 1, MAX_PIXEL_RATIO)
+            }
             dragRotate={false}
             touchPitch={false}
             // Attribution is placed by hand below: bottom-right on desktop as
@@ -490,13 +487,8 @@ function MapView({
       <div className="fixed inset-0 pointer-events-none">
         {/* The card column: top-left, clear of the logo button. On a phone it
             sits full-width at the bottom instead — the search bar in the intro,
-            the map key during the story (they never show together), the latter
-            just above the control bar (Narrator: p-4 pb-6 around 44px buttons
-            → the buttons start 68px up; 8px of air above them). */}
-        <div
-          className={`fixed inset-x-3 flex flex-col gap-3 md:static md:m-4 md:ml-16 md:w-md ${
-            showCard ? "bottom-[76px]" : "bottom-6"
-          }`}
+            the explore hint on the far step (they never show together). */}
+        <div className="fixed inset-x-3 bottom-6 flex flex-col gap-3 md:static md:m-4 md:ml-16 md:w-md"
         >
           {/* The intro is just the search bar — the pitch lives in IntroOverlay. */}
           {phase !== "intro" && <Narrator boroughOf={boroughOf} />}
@@ -541,7 +533,7 @@ function MapView({
                       </button>
                     </div>
                   )}
-                  <StepLegend />
+                  <ExploreHint />
                 </div>
               </motion.div>
             )}
