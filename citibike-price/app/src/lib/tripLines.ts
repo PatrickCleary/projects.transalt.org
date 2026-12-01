@@ -1,10 +1,10 @@
 // Animated routed-trip lines, drawn with deck.gl over the MapLibre map.
 //
 // On selection we decode the origin station's per-destination polylines and
-// split them into two tiers (≤11 min and the <45 min ). Each vertex
+// split them into two tiers (≤13 min and the <45 min ). Each vertex
 // carries a timestamp = the ride time to reach it at a constant 11.2 mph. The
 // two tiers are driven INDEPENDENTLY via setTiers(): the "near" step draws the
-// ≤11 set out, the "far" step draws the full ≤45 set out in all-blue.
+// ≤13 set out, the "far" step draws the full ≤45 set out in all-blue.
 //
 // Each line carries a head (ScatterplotLayer): a bead rides the drawing front,
 // then "plops" (scale overshoot) into the destination dock. Lines are drawn as
@@ -20,8 +20,8 @@ import type { Routes } from "./trips";
 import { PLAYBACK_SPEEDUP, useHover, type StepKey } from "./store";
 import { DOCKS_LAYER } from "./dockController";
 
-export const COLOR_NEAR: [number, number, number] = [245, 83, 43]; // ≤11 min — brand orange
-export const COLOR_ALL: [number, number, number] = [99, 102, 241]; // 11–45 min — indigo
+export const COLOR_NEAR: [number, number, number] = [245, 83, 43]; // ≤13 min — brand orange
+export const COLOR_ALL: [number, number, number] = [99, 102, 241]; // 13–45 min — indigo
 
 // Ride speed used to convert route distance into ride time.
 const SPEED_MPS = (11.2 * 1609.344) / 3600; // 11.2 mph ≈ 5.01 m/s
@@ -63,6 +63,36 @@ const fitPadding = (): Padding => {
   return { top: p, bottom: p + CONTROL_BAR_PX, left: p, right: p };
 };
 
+// Route simplification tolerance, metres. The routed polylines carry a vertex
+// every ~40m (≈470k across a busy dock's ≤45 set); at this tolerance the drawn
+// line is indistinguishable at any zoom the story uses, with ~85% fewer
+// vertices. See simplify().
+const SIMPLIFY_M = 2;
+
+// TripsLayer draws every segment of every route each frame and only discards
+// pixels outside the comet window in the fragment shader — so the full route
+// network is rasterized per frame, hundreds of routes deep near the origin. On a
+// phone GPU (and at DPR 3) that fill is what makes the draw-out stutter. This
+// collapses a segment in the VERTEX shader when it lies entirely outside
+// [currentTime - trailLength, currentTime], so only the live comets reach the
+// rasterizer. Same uniforms, same data: nothing extra per frame on the CPU.
+class CulledTripsLayer<D> extends TripsLayer<D> {
+  static layerName = "CulledTripsLayer";
+  getShaders() {
+    const shaders = super.getShaders();
+    shaders.inject = {
+      ...shaders.inject,
+      "vs:#main-end": `${shaders.inject["vs:#main-end"]}
+if (instanceTimestamps > trips.currentTime ||
+    (trips.fadeTrail && instanceNextTimestamps < trips.currentTime - trips.trailLength)) {
+  gl_Position = vec4(0.0); // degenerate: the whole segment draws nothing
+}
+`,
+    };
+    return shaders;
+  }
+}
+
 // Comet tail length, in ride-seconds. Speed is constant (SPEED_MPS), so this is
 // a fixed on-the-ground length: each line is a moving segment of this span that
 // fades out behind the head, so a line fully fades once its head docks.
@@ -95,7 +125,7 @@ const HIDDEN: TierState = { visible: false, progress: 0, opacity: 1 };
 const clamp01 = (x: number) => (x < 0 ? 0 : x > 1 ? 1 : x);
 
 // The trip-line frame is a pure function of (step, local progress t ∈ [0,1]):
-// step "near" draws the ≤11 set out; step "far" draws the full ≤45 set out in
+// step "near" draws the ≤13 set out; step "far" draws the full ≤45 set out in
 // all-blue. Returns the two tier states to feed setTiers — all camera/dock
 // concerns live elsewhere.
 export function tiersForPhase(
@@ -108,7 +138,7 @@ export function tiersForPhase(
       all: HIDDEN,
     };
   }
-  // "far": the ≤45 set is a superset of the ≤11 set, so the all tier already
+  // "far": the ≤45 set is a superset of the ≤13 set, so the all tier already
   // covers every near destination — draw it alone, recoloured all-blue. (Don't
   // also draw the near tier: it's scaled by nearEnd, not allEnd, so it'd crawl
   // out at ~nearEnd/allEnd speed as a redundant slow second wave.)
@@ -173,13 +203,66 @@ function decode(
     .map(([lat, lng]) => [lng, lat] as [number, number]);
   if (path.length < 2) return null;
   // timestamps are ride-seconds at SPEED_MPS (cumulative), offset by start.
+  // Computed on the FULL path, before simplifying, so a kept vertex keeps its
+  // true ride time and arrivals don't shift.
   const timestamps = [start];
   for (let i = 1; i < path.length; i++) {
     timestamps.push(
       timestamps[i - 1] + meters(path[i - 1], path[i]) / SPEED_MPS,
     );
   }
-  return { id, path, timestamps, color };
+  return { id, color, ...simplify(path, timestamps, SIMPLIFY_M) };
+}
+
+// Douglas–Peucker over a path (and its parallel timestamps), keeping vertices
+// that deviate more than `tol` metres from the simplified line. Works in a
+// local equirectangular plane, which is exact enough at city scale.
+function simplify(
+  path: [number, number][],
+  timestamps: number[],
+  tol: number,
+): { path: [number, number][]; timestamps: number[] } {
+  const n = path.length;
+  if (n < 3) return { path, timestamps };
+  const ky = 111320; // metres per degree of latitude
+  const kx = ky * Math.cos((path[0][1] * Math.PI) / 180);
+  const xs = path.map((p) => p[0] * kx);
+  const ys = path.map((p) => p[1] * ky);
+  const keep = new Uint8Array(n);
+  keep[0] = keep[n - 1] = 1;
+  const tol2 = tol * tol;
+  const stack: [number, number][] = [[0, n - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop()!;
+    const dx = xs[b] - xs[a];
+    const dy = ys[b] - ys[a];
+    const len2 = dx * dx + dy * dy || 1;
+    let worst = 0;
+    let at = -1;
+    for (let i = a + 1; i < b; i++) {
+      const u = clamp01(((xs[i] - xs[a]) * dx + (ys[i] - ys[a]) * dy) / len2);
+      const ex = xs[a] + u * dx - xs[i];
+      const ey = ys[a] + u * dy - ys[i];
+      const d2 = ex * ex + ey * ey;
+      if (d2 > worst) {
+        worst = d2;
+        at = i;
+      }
+    }
+    if (worst > tol2) {
+      keep[at] = 1;
+      stack.push([a, at], [at, b]);
+    }
+  }
+  const outPath: [number, number][] = [];
+  const outTimes: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) {
+      outPath.push(path[i]);
+      outTimes.push(timestamps[i]);
+    }
+  }
+  return { path: outPath, timestamps: outTimes };
 }
 
 const lastArrival = (trips: Trip[]): number =>
@@ -295,11 +378,11 @@ export class TripLines {
   }
 
   // Decode a station's routes into the two tiers. The all tier is the <45 min
-  // band; the ≤11 set is its own tier (and stays its colour throughout).
+  // band; the ≤13 set is its own tier (and stays its colour throughout).
   show(routes: Routes) {
-    const near = new Set(Object.keys(routes["11"]));
-    this.nearTrips = Object.keys(routes["11"])
-      .map((dest) => decode(dest, routes["11"][dest], COLOR_NEAR, 0))
+    const near = new Set(Object.keys(routes["13"]));
+    this.nearTrips = Object.keys(routes["13"])
+      .map((dest) => decode(dest, routes["13"][dest], COLOR_NEAR, 0))
       .filter((t): t is Trip => t !== null);
     this.allTrips = Object.keys(routes["45"])
       .map((dest) => decode(dest, routes["45"][dest], COLOR_ALL, 0))
@@ -395,7 +478,7 @@ export class TripLines {
     };
 
     // All first, near last: when both tiers show (the far step's toggle), the
-    // ≤11 docks sit on top of the ≤45 superset instead of being buried under it.
+    // ≤13 docks sit on top of the ≤45 superset instead of being buried under it.
     build(this.allTrips, this.allEnd, this.allDone, all);
     build(this.nearTrips, this.nearEnd, this.nearDone, near);
 
@@ -415,7 +498,7 @@ export class TripLines {
       end: number,
       tier: TierState,
     ) =>
-      new TripsLayer<Trip>({
+      new CulledTripsLayer<Trip>({
         id,
         data: tier.visible ? trips : [],
         getPath: (d) => d.path,
@@ -438,7 +521,7 @@ export class TripLines {
 
     this.overlay.setProps({
       layers: [
-        // near under all so the 45-min set overlays the faded 11-min set
+        // near under all so the 45-min set overlays the faded 13-min set
         tripLayer(TRIP_NEAR, this.nearTrips, this.nearEnd, near),
         tripLayer(TRIP_ALL, this.allTrips, this.allEnd, all),
         new ScatterplotLayer<Head>({
